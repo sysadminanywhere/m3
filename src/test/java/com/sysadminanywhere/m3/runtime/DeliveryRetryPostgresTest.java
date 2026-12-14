@@ -44,6 +44,29 @@ class DeliveryRetryPostgresTest {
         assertEquals("payload", Files.readString(output.resolve(auto + "-file")));
         assertEquals(java.util.List.of("RUNNING", "UNCERTAIN", "RETRY", "RUNNING", "DELIVERED"), jdbc.queryForList("select status from community.job_event where job_id=? order by id", String.class, auto));
     }
+    @Test void dispatchBoundsConcurrentClaimsAndDrainsBacklog(@TempDir Path dir, DriverManagerDataSource ds) throws Exception {
+        var jdbc = new JdbcTemplate(ds);
+        var mapper = new ObjectMapper();
+        Path source = Files.writeString(dir.resolve("original"), "payload");
+        Path output = dir.resolve("out");
+        var config = mapper.createObjectNode();
+        config.putArray("recipients").addObject().put("id","out").put("type","directory").putObject("settings").put("path",output.toString());
+        config.putArray("rules").addObject().put("id","r").put("recipientId","out");
+        jdbc.update("insert into community.config_bundle(version,document_json) values (1,cast(? as jsonb))",config.toString());
+        var message = UUID.randomUUID();
+        jdbc.update("insert into community.message_record(id,source_id,checksum,original_name,storage_key,status) values (?,'s',?,'file',?,'RECEIVED')",message,checksum(source),source.toString());
+        jdbc.update("insert into community.execution_job(id,message_id,rule_id,rule_version,status) select gen_random_uuid(),?,'r',1,'READY' from generate_series(1,7)",message);
+        var worker = new DirectoryDeliveryScheduler(jdbc,mapper,new DataSourceTransactionManager(ds),"worker","default");
+        assertThrows(IllegalArgumentException.class, () -> worker.configureDispatch(0,1000,1));
+        worker.configureDispatch(4,30000,2);
+        worker.dispatch();
+        assertEquals(4,jdbc.queryForObject("select count(*) from community.execution_job where status='DELIVERED'",Integer.class));
+        assertEquals(3,jdbc.queryForObject("select count(*) from community.execution_job where status='READY' and attempts=0",Integer.class));
+        worker.dispatch();
+        assertEquals(7,jdbc.queryForObject("select count(*) from community.execution_job where status='DELIVERED' and attempts=1",Integer.class));
+        try (var paths = Files.list(output)) { assertEquals(7,paths.count()); }
+    }
+
     @Test void damagedOriginalIsNotDelivered(@TempDir Path dir, DriverManagerDataSource ds) throws Exception {
         var jdbc = new JdbcTemplate(ds); var mapper = new ObjectMapper();
         Path source = Files.writeString(dir.resolve("original"), "original");

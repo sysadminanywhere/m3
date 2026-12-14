@@ -2,6 +2,8 @@ server:
   port: ${SERVER_PORT:8080}
 spring:
   application.name: m3-community
+  # Allow ingestion and delivery to run while cleanup enumerates storage.
+  task.scheduling.pool.size: 3
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/m3}
     username: ${DB_USER:m3}

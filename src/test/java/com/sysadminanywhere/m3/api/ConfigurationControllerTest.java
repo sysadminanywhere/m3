@@ -77,7 +77,7 @@ class ConfigurationControllerTest {
         mvc.perform(post("/api/v2/configuration/validate").contentType("application/json")
                 .content("{\"formatVersion\":\"2\",\"connections\":[{\"id\":\"c\",\"type\":\"directory\"}],\"rules\":[{\"id\":\"r\",\"sourceIds\":[\"s\"],\"condition\":{\"regex\":\".*\"}}]}"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.errors[0]").value("$.connections[0].settings.path: nonempty path required"))
-                .andExpect(jsonPath("$.errors[1]").value("$.rules[0].condition: only fileNameEquals is supported"));
+                .andExpect(jsonPath("$.errors[1]").value("$.rules[0].condition.regex: unknown condition"));
     }
     @Test void mergesUpdatesAndExplicitDeletes() throws Exception {
         ObjectMapper mapper = new ObjectMapper();

@@ -60,11 +60,54 @@ public class DirectoryDeliveryScheduler {
         this(jdbc, mapper, transactionManager, workerId, workerGroup, retryBaseSeconds, retryMaxSeconds, false);
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private KafkaPublisher kafka;
+    @org.springframework.beans.factory.annotation.Autowired
+    private BrokerPublisher brokers;
+
+    private int batchSize = 32;
+    private long batchMillis = 1000;
+    private int parallelism = 1;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void configureDispatch(@Value("${m3.delivery.batch-size:32}") int size,
+                           @Value("${m3.delivery.batch-millis:1000}") long millis,
+                           @Value("${m3.delivery.parallelism:1}") int workers) {
+        if (size < 1 || size > 1000 || millis < 1 || millis > 60000 || workers < 1 || workers > 32)
+            throw new IllegalArgumentException("Invalid delivery batch limits");
+        batchSize = size;
+        batchMillis = millis;
+        parallelism = workers;
+    }
+
     @Scheduled(fixedDelayString = "${m3.delivery.fixed-delay-ms:1000}")
     public void dispatch() {
         recoverExpiredLeases();
         if (allowAutoRetryUncertain) scheduleUncertainRetries();
-        for (Job job : claim(1)) deliver(job);
+        long started = System.nanoTime();
+        var remaining = new java.util.concurrent.atomic.AtomicInteger(batchSize);
+        Runnable drain = () -> {
+            while (!Thread.currentThread().isInterrupted() && remaining.getAndDecrement() > 0) {
+                if (System.nanoTime() - started >= TimeUnit.MILLISECONDS.toNanos(batchMillis)) break;
+                // Never start the lease of a job waiting behind another delivery.
+                var jobs = claim(1);
+                if (jobs.isEmpty()) break;
+                deliver(jobs.getFirst());
+            }
+        };
+        if (parallelism == 1) {
+            drain.run();
+            return;
+        }
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var tasks = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+            for (int i = 0; i < Math.min(parallelism,batchSize); i++) tasks.add(pool.submit(drain));
+            for (var task : tasks) task.get();
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+        } catch (java.util.concurrent.ExecutionException failure) {
+            throw new IllegalStateException("Delivery worker failed", failure.getCause());
+        }
     }
 
     private void scheduleUncertainRetries() {
@@ -93,13 +136,22 @@ public class DirectoryDeliveryScheduler {
                 with candidate as (select j.id from community.execution_job j
                   join community.config_bundle c on c.version=j.rule_version
                   cross join lateral (select r from jsonb_array_elements(c.document_json->'rules') r where r->>'id'=j.rule_id limit 1) rule
-                  where j.execution_group = ? and j.status in ('READY','RETRY') and j.next_attempt_at <= now()
+                  left join community.flow_control f on f.kind='recipient' and f.target=rule.r->>'recipientId'
+                  where not coalesce(f.paused,false) and (f.next_slot is null or f.next_slot<=clock_timestamp())
+                  and (f.blocked_until is null or f.blocked_until<=clock_timestamp())
+                  and (rule.r->>'deliveryWindowUtc' is null or
+                    case when left(rule.r->>'deliveryWindowUtc',5)<right(rule.r->>'deliveryWindowUtc',5)
+                    then to_char(now() at time zone 'UTC','HH24:MI')>=left(rule.r->>'deliveryWindowUtc',5)
+                     and to_char(now() at time zone 'UTC','HH24:MI')<right(rule.r->>'deliveryWindowUtc',5)
+                    else to_char(now() at time zone 'UTC','HH24:MI')>=left(rule.r->>'deliveryWindowUtc',5)
+                      or to_char(now() at time zone 'UTC','HH24:MI')<right(rule.r->>'deliveryWindowUtc',5) end)
+                  and j.execution_group = ? and j.status in ('READY','RETRY') and j.next_attempt_at <= now()
                   and (coalesce(rule.r->>'processingMode','PARALLEL') <> 'SEQUENTIAL' or not exists (
                     select 1 from community.execution_job earlier
                     where earlier.rule_id=j.rule_id and earlier.execution_group=j.execution_group
                       and earlier.id<>j.id
                       and (earlier.status='RUNNING' or ((earlier.created_at, earlier.id) < (j.created_at, j.id)
-                        and (earlier.status='READY' or (earlier.status in ('RETRY','UNCERTAIN') and coalesce(rule.r->>'onError','STOP')='STOP'))))))
+                        and (earlier.status='READY' or (earlier.status in ('RETRY','UNCERTAIN','DEAD_LETTER') and coalesce(rule.r->>'onError','STOP')='STOP'))))))
                   order by j.created_at, j.id for update of j skip locked limit ?)
                 update community.execution_job j set status='RUNNING', claimed_by=?, lease_until=now() + interval '60 seconds', attempts=attempts+1
                 from candidate where j.id=candidate.id
@@ -121,9 +173,9 @@ public class DirectoryDeliveryScheduler {
         }, 15, 15, TimeUnit.SECONDS);
         try {
             JobPayload payload = jdbc.queryForObject("""
-                    select m.storage_key, m.original_name, c.document_json, m.checksum from community.execution_job j
+                    select m.storage_key, m.original_name, c.document_json, m.checksum, m.received_at from community.execution_job j
                     join community.message_record m on m.id=j.message_id join community.config_bundle c on c.version=j.rule_version where j.id=?
-                    """, (rs, row) -> new JobPayload(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)), job.id());
+                    """, (rs, row) -> new JobPayload(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),rs.getObject(5,java.time.OffsetDateTime.class)), job.id());
             JsonNode configuration = mapper.readTree(payload.configJson());
             JsonNode rule = find(configuration.path("rules"), job.ruleId());
             JsonNode recipient = find(configuration.path("recipients"), rule.path("recipientId").asText());
@@ -134,12 +186,25 @@ public class DirectoryDeliveryScheduler {
                 try (var connection=SftpConnection.open(settings.path("host").asText(),settings.path("port").asInt(22),
                         settings.path("username").asText(),settings.path("hostKeyFingerprint").asText(),settings.path("credentialRef").asText(),
                         settings.path("authMethod").asText("PASSWORD"),settings.path("credentialProvider").asText("COMMUNITY"),java.time.Duration.ofSeconds(30),secrets)) {
-                    SftpPublisher.publish(connection.client(),Path.of(payload.storageKey()),settings.path("path").asText(),job.id()+"-"+payload.originalName(),payload.checksum(),() -> {
+                    SftpPublisher.publish(connection.client(),Path.of(payload.storageKey()),settings.path("path").asText(),deliveryName(job.id(),payload,rule),payload.checksum(),() -> {
                         if (lost.get() || !renew(job)) throw new java.io.IOException("Delivery lease lost before publication");
                         publicationStarted.set(true);
                     });
                 }
                 jdbc.update("update community.execution_job set status='DELIVERED', completed_at=now(), lease_until=null, claimed_by=null, last_error=null where id=? and status='RUNNING' and claimed_by=? and attempts=? and lease_until > now()",job.id(),workerId,job.attempts());
+                return;
+            }
+            String type=recipient.path("type").asText();
+            if (List.of("kafka","rabbitmq","s3").contains(type)) {
+                remoteDelivery.set(true);
+                BeforePublish fence=() -> {
+                    if (lost.get() || !renew(job)) throw new java.io.IOException("Delivery lease lost before publication");
+                    publicationStarted.set(true);
+                };
+                var settings=recipient.path("settings");
+                if ("kafka".equals(type)) kafka.publish(settings.path("topic").asText(),Path.of(payload.storageKey()),payload.checksum(),job.id(),fence);
+                else brokers.publish(type,settings,Path.of(payload.storageKey()),payload.checksum(),job.id(),fence);
+                jdbc.update("update community.execution_job set status='DELIVERED',completed_at=now(),lease_until=null,claimed_by=null,last_error=null where id=? and status='RUNNING' and claimed_by=? and attempts=? and lease_until>now()",job.id(),workerId,job.attempts());
                 return;
             }
             if ("http".equals(recipient.path("type").asText())) {
@@ -158,7 +223,7 @@ public class DirectoryDeliveryScheduler {
             if (recipient.path("settings").path("path").asText().isBlank()) throw new IllegalStateException("Recipient directory is not configured");
             if (!renew(job) || lost.get()) return;
             Files.createDirectories(outputDirectory);
-            Path target = outputDirectory.resolve(job.id() + "-" + payload.originalName());
+            Path target = outputDirectory.resolve(deliveryName(job.id(),payload,rule));
             copyAtomically(Path.of(payload.storageKey()), target, payload.checksum(), () -> {
                 if (lost.get() || !renew(job)) throw new java.io.IOException("Delivery lease lost before publication");
                 publicationStarted.set(true);
@@ -225,9 +290,18 @@ public class DirectoryDeliveryScheduler {
         return Math.min(delay, max);
     }
 
+    static String deliveryName(UUID id, JobPayload payload, JsonNode rule) {
+        String suffix=rule.path("nameTemplate").asText("{name}")
+                .replace("{date}",payload.receivedAt().withOffsetSameInstant(java.time.ZoneOffset.UTC).toLocalDate().toString())
+                .replace("{sha256}",payload.checksum()).replace("{name}",payload.originalName());
+        if (suffix.isBlank() || suffix.contains("/") || suffix.contains("\\") || suffix.contains(":")
+                || suffix.chars().anyMatch(Character::isISOControl)) throw new IllegalArgumentException("Invalid output filename");
+        return id+"-"+suffix;
+    }
+
     static String truncate(String input) { return input == null ? "unknown failure" : input.substring(0, Math.min(input.length(), 1000)); }
     private static JsonNode find(JsonNode array, String id) { for (JsonNode n : array) if (id.equals(n.path("id").asText())) return n; return com.fasterxml.jackson.databind.node.MissingNode.getInstance(); }
     record Job(UUID id, UUID messageId, String ruleId, int ruleVersion, int attempts) {}
     private record UncertainJob(UUID id, int attempts) {}
-    record JobPayload(String storageKey, String originalName, String configJson, String checksum) {}
+    record JobPayload(String storageKey, String originalName, String configJson, String checksum,java.time.OffsetDateTime receivedAt) {}
 }

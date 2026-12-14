@@ -46,14 +46,82 @@ public class OperationsController {
             @RequestParam(required=false) String group, @RequestParam(required=false) String source,
             @RequestParam(defaultValue="100") int limit, @RequestParam(defaultValue="0") int offset) {
         if (limit < 1 || limit > 500 || offset < 0) throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "Invalid pagination");
+        return queryJobs(status,group,source,limit,offset,null);
+    }
+
+    private List<JobSummary> queryJobs(String status, String group, String source, int limit, int offset, String cursor) {
         StringBuilder sql = new StringBuilder("select j.id,j.message_id,j.rule_id,j.rule_version,j.execution_group,j.status,j.attempts,j.last_error,j.created_at,j.completed_at from community.execution_job j join community.message_record m on m.id=j.message_id where 1=1");
         var parameters = new java.util.ArrayList<Object>();
         if (status != null && !status.isBlank()) { sql.append(" and j.status=?"); parameters.add(status); }
         if (group != null && !group.isBlank()) { sql.append(" and j.execution_group=?"); parameters.add(group); }
         if (source != null && !source.isBlank()) { sql.append(" and m.source_id=?"); parameters.add(source); }
+        before(sql,parameters,"j.created_at,j.id",cursor);
         sql.append(" order by j.created_at desc,j.id desc limit ? offset ?"); parameters.add(limit); parameters.add(offset);
         return jdbc.query(sql.toString(), (rs,row) -> new JobSummary(UUID.fromString(rs.getString(1)),UUID.fromString(rs.getString(2)),rs.getString(3),rs.getInt(4),rs.getString(5),rs.getString(6),rs.getInt(7),rs.getString(8),rs.getObject(9,OffsetDateTime.class),rs.getObject(10,OffsetDateTime.class)), parameters.toArray());
     }
+    public record Page<T>(List<T> items, String nextCursor) {}
+
+    private static void validateLimit(int limit) {
+        if (limit < 1 || limit > 500) throw invalidPage();
+    }
+
+    private static org.springframework.web.server.ResponseStatusException invalidPage() {
+        return new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST, "Invalid page or date range");
+    }
+
+    private static void before(StringBuilder sql, List<Object> args, String columns, String cursor) {
+        if (cursor == null || cursor.isBlank()) return;
+        String[] parts = cursor.split("_",-1);
+        if (parts.length != 2) throw invalidPage();
+        try {
+            args.add(OffsetDateTime.parse(parts[0]));
+            args.add(UUID.fromString(parts[1]));
+        } catch (java.time.DateTimeException | IllegalArgumentException error) { throw invalidPage(); }
+        sql.append(" and (").append(columns).append(") < (?,?)");
+    }
+
+    private static String cursor(OffsetDateTime timestamp, UUID id) {
+        return timestamp.toInstant() + "_" + id;
+    }
+
+    @GetMapping("/messages/search")
+    public Page<MessageSummary> searchMessages(@RequestParam(required=false) String source,
+            @RequestParam(required=false) String name, @RequestParam(required=false) String status,
+            @RequestParam(required=false) String checksum, @RequestParam(required=false) OffsetDateTime from,
+            @RequestParam(required=false) OffsetDateTime until, @RequestParam(required=false) String cursor,
+            @RequestParam(defaultValue="100") int limit) {
+        validateLimit(limit);
+        if (from != null && until != null && !from.isBefore(until)) throw invalidPage();
+        var sql = new StringBuilder("select id,source_id,checksum,original_name,status,received_at,retain_until from community.message_record where true");
+        var args = new java.util.ArrayList<Object>();
+        if (source != null && !source.isBlank()) { sql.append(" and source_id=?"); args.add(source); }
+        if (name != null && !name.isBlank()) { sql.append(" and strpos(lower(original_name),lower(?))>0"); args.add(name); }
+        if (status != null && !status.isBlank()) { sql.append(" and status=?"); args.add(status); }
+        if (checksum != null && !checksum.isBlank()) { sql.append(" and checksum=lower(?)"); args.add(checksum); }
+        if (from != null) { sql.append(" and received_at>=?"); args.add(from); }
+        if (until != null) { sql.append(" and received_at<?"); args.add(until); }
+        before(sql,args,"received_at,id",cursor);
+        sql.append(" order by received_at desc,id desc limit ?");
+        args.add(limit+1);
+        var items = jdbc.query(sql.toString(), (rs,row) -> new MessageSummary(rs.getObject(1,UUID.class),
+                rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),
+                rs.getObject(6,OffsetDateTime.class),rs.getObject(7,OffsetDateTime.class)),args.toArray());
+        if (items.size() <= limit) return new Page<>(items,null);
+        var last = items.get(limit-1);
+        return new Page<>(items.subList(0,limit),cursor(last.receivedAt(),last.id()));
+    }
+
+    @GetMapping("/jobs/page")
+    public Page<JobSummary> jobPage(@RequestParam(required=false) String status,
+            @RequestParam(required=false) String group, @RequestParam(required=false) String source,
+            @RequestParam(required=false) String cursor, @RequestParam(defaultValue="100") int limit) {
+        validateLimit(limit);
+        var items = queryJobs(status,group,source,limit+1,0,cursor);
+        if (items.size() <= limit) return new Page<>(items,null);
+        var last = items.get(limit-1);
+        return new Page<>(items.subList(0,limit),cursor(last.createdAt(),last.id()));
+    }
+
     @GetMapping("/metrics/summary") public Map<String,Object> summary() {
         Long messages=jdbc.queryForObject("select count(*) from community.message_record",Long.class);
         Map<String,Long> jobs=new java.util.LinkedHashMap<>();
@@ -61,7 +129,12 @@ public class OperationsController {
         Map<String,Map<String,Long>> groups=new java.util.LinkedHashMap<>();
         jdbc.query("select execution_group,status,count(*) from community.execution_job group by execution_group,status order by execution_group,status",
                 (org.springframework.jdbc.core.RowCallbackHandler) rs -> groups.computeIfAbsent(rs.getString(1),ignored -> new java.util.LinkedHashMap<>()).put(rs.getString(2),rs.getLong(3)));
-        return Map.of("messages",messages,"jobsByStatus",jobs,"jobsByGroup",groups);
+        var orphans = jdbc.queryForMap("""
+                select count(*) as candidates, coalesce(sum(size_bytes),0) as bytes,
+                       coalesce(extract(epoch from now()-min(first_seen)),0)::bigint as "oldestSeconds"
+                from community.orphan_candidate
+                """);
+        return Map.of("messages",messages,"jobsByStatus",jobs,"jobsByGroup",groups,"orphanStorage",orphans);
     }
     @GetMapping("/notifications/deliveries") public List<NotificationDelivery> notificationDeliveries(
             @RequestParam(defaultValue="100") int limit, @RequestParam(defaultValue="0") int offset) {
@@ -103,13 +176,13 @@ public class OperationsController {
     public List<NotificationAttempt> notificationAttempts(String channel,String eventId,int limit,int offset) { return notificationAttempts(channel,eventId,null,limit,offset); }
     public record NotificationAttempt(int attempt,String outcome,OffsetDateTime finishedAt) {}
     @PostMapping("/jobs/{id}/retry") public ResponseEntity<?> retry(@PathVariable UUID id) {
-        int changed = jdbc.update("update community.execution_job set status='READY', next_attempt_at=now(), claimed_by=null, lease_until=null, last_error=null, completed_at=null where id=? and status in ('DELIVERED','UNCERTAIN')", id);
-        if (changed == 0) return ResponseEntity.status(409).body(Map.of("error", "job_cannot_be_retried", "message", "Only delivered or uncertain jobs can be retried."));
+        int changed = jdbc.update("update community.execution_job set status='READY', next_attempt_at=now(), claimed_by=null, lease_until=null, last_error=null, completed_at=null where id=? and status in ('DELIVERED','UNCERTAIN','DEAD_LETTER')", id);
+        if (changed == 0) return ResponseEntity.status(409).body(Map.of("error", "job_cannot_be_retried", "message", "Only delivered, uncertain or dead-letter jobs can be retried."));
         return ResponseEntity.accepted().body(Map.of("id", id, "status", "READY", "notice", "Delivery retry can create a duplicate at the recipient."));
     }
     @Transactional
     @PostMapping("/messages/{id}/reprocess") public ResponseEntity<?> reprocess(@PathVariable UUID id) {
-        var records = jdbc.query("select source_id,original_name from community.message_record where id=? for update", (rs,row) -> new ReprocessMessage(rs.getString(1),rs.getString(2)), id);
+        var records = jdbc.query("select source_id,original_name,storage_key from community.message_record where id=? for update", (rs,row) -> new ReprocessMessage(rs.getString(1),rs.getString(2),rs.getString(3)), id);
         if (records.isEmpty()) return ResponseEntity.notFound().build();
         var configurations = jdbc.query("select version,document_json::text from community.config_bundle order by version desc limit 1", (rs,row) -> new Configuration(rs.getInt(1),rs.getString(2)));
         if (configurations.isEmpty()) return ResponseEntity.status(409).body(Map.of("error", "no_published_configuration"));
@@ -120,15 +193,20 @@ public class OperationsController {
         JsonNode source = null;
         for (JsonNode item : document.path("sources")) if (message.sourceId().equals(item.path("id").asText())) { source=item; break; }
         if (source == null) return ResponseEntity.status(409).body(Map.of("error", "source_not_in_current_configuration"));
-        boolean first = "FIRST_MATCHING".equals(source.path("ruleSelection").asText());
-        int created = 0;
-        for (JsonNode rule : document.path("rules")) {
-            boolean referenced = false; for (JsonNode candidate : rule.path("sourceIds")) if (message.sourceId().equals(candidate.asText())) referenced = true;
-            String condition = rule.path("condition").path("fileNameEquals").asText();
-            if (!referenced || !rule.path("enabled").asBoolean(true) || (!condition.isBlank() && !condition.equals(message.originalName()))) continue;
-            String group = rule.path("executionGroup").asText("default"); if (group.isBlank()) group="default";
-            jdbc.update("insert into community.execution_job(id,message_id,rule_id,rule_version,execution_group,status) values (?,?,?,?,?, 'READY')", UUID.randomUUID(), id, rule.path("id").asText(), config.version(), group);
-            created++; if (first) break;
+        long size=0;
+        if (!document.path("rules").findValues("minBytes").isEmpty() || !document.path("rules").findValues("maxBytes").isEmpty()) {
+            try { size=Files.size(Path.of(message.key())); }
+            catch (java.io.IOException error) { return ResponseEntity.status(503).body(Map.of("error","original_unavailable")); }
+        }
+        byte[] content;
+        try { content=com.sysadminanywhere.m3.runtime.RuleContent.read(document,Path.of(message.key())); }
+        catch (java.io.IOException error) { return ResponseEntity.status(503).body(Map.of("error","original_unavailable")); }
+        int created=0;
+        for (var decision : com.sysadminanywhere.m3.runtime.RuleEvaluator.evaluate(document,message.sourceId(),message.originalName(),size,content)) {
+            if (!decision.selected()) continue;
+            jdbc.update("insert into community.execution_job(id,message_id,rule_id,rule_version,execution_group,status) values (?,?,?,?,?,'READY')",
+                    UUID.randomUUID(),id,decision.ruleId(),config.version(),decision.group());
+            created++;
         }
         if (created == 0) return ResponseEntity.status(409).body(Map.of("error", "no_matching_current_rules"));
         return ResponseEntity.accepted().body(Map.of("messageId", id, "createdJobs", created, "configurationVersion",config.version(), "notice", "Reprocessing uses the current configuration and may create duplicate deliveries."));
@@ -141,7 +219,7 @@ public class OperationsController {
     @Transactional
     @DeleteMapping("/messages/{id}") public ResponseEntity<?> deleteMessage(@PathVariable UUID id) {
         jdbc.execute("select pg_advisory_xact_lock(8273643)");
-        var locked = jdbc.query("select source_id,checksum,coalesce(retain_until > now(), false) from community.message_record where id=? for update", (rs,row) -> new RetentionState(rs.getString(1),rs.getString(2),rs.getBoolean(3)), id);
+        var locked = jdbc.query("select source_id,checksum,storage_key,coalesce(retain_until > now(), false) from community.message_record where id=? for update", (rs,row) -> new RetentionState(rs.getString(1),rs.getString(2),rs.getString(3),rs.getBoolean(4)), id);
         if (locked.isEmpty()) return ResponseEntity.notFound().build();
         RetentionState message = locked.get(0);
         if (message.retained()) return ResponseEntity.status(409).body(Map.of("error", "retention_active"));
@@ -157,9 +235,7 @@ public class OperationsController {
         jdbc.update("delete from community.job_event where job_id in (select id from community.execution_job where message_id=?)",id);
         jdbc.update("delete from community.execution_job where message_id=?",id);
         jdbc.update("delete from community.message_record where id=?",id);
-        // A storage key may alias a different checksum. Restart every grace period
-        // whenever a reference disappears, even if cleanup never observed it.
-        jdbc.update("delete from community.orphan_candidate");
+        resetGracePeriod(message);
         return ResponseEntity.accepted().body(Map.of("id",id,"notice","Metadata removed; unreferenced content is removed by delayed orphan cleanup."));
     }
     @GetMapping("/messages/{id}/integrity") public ResponseEntity<?> integrity(@PathVariable UUID id) {
@@ -182,8 +258,26 @@ public class OperationsController {
     public record JobSummary(UUID id, UUID messageId, String ruleId, int ruleVersion, String executionGroup, String status, int attempts, String lastError, OffsetDateTime createdAt, OffsetDateTime completedAt) {}
     public record JobEvent(String status, int attempt, String workerId, String error, OffsetDateTime occurredAt) {}
     public record RetentionRequest(OffsetDateTime retainUntil) {}
-    private record RetentionState(String sourceId, String checksum, boolean retained) {}
-    private record ReprocessMessage(String sourceId, String originalName) {}
+    private void resetGracePeriod(RetentionState message) {
+        // Old candidates lack paths until the next scan. Keep their full grace period.
+        jdbc.update("delete from community.orphan_candidate where checksum=? or storage_path is null",message.checksum());
+        var aliases = new java.util.ArrayList<String>();
+        jdbc.query("select checksum,storage_path from community.orphan_candidate",
+                (org.springframework.jdbc.core.RowCallbackHandler) rs -> {
+            try {
+                Path key = Path.of(message.storageKey()), candidate = Path.of(rs.getString(2));
+                if (key.toAbsolutePath().normalize().equals(candidate.toAbsolutePath().normalize())
+                        || (!Files.notExists(key) && Files.isSameFile(key,candidate))) aliases.add(rs.getString(1));
+            } catch (java.io.IOException | java.nio.file.InvalidPathException failure) {
+                aliases.add(rs.getString(1)); // Cannot exclude a physical alias.
+            }
+        });
+        if (!aliases.isEmpty()) jdbc.batchUpdate("delete from community.orphan_candidate where checksum=?",
+                aliases, 256, (ps, checksum) -> ps.setString(1,checksum));
+    }
+
+    private record RetentionState(String sourceId, String checksum, String storageKey, boolean retained) {}
+    private record ReprocessMessage(String sourceId, String originalName, String key) {}
     private record Configuration(int version, String json) {}
     private record MessageStorage(String checksum,String storageKey) {}
     private static String sha256(Path file) throws Exception { MessageDigest digest=MessageDigest.getInstance("SHA-256"); try (var input=Files.newInputStream(file)) { input.transferTo(new java.security.DigestOutputStream(java.io.OutputStream.nullOutputStream(),digest)); } return HexFormat.of().formatHex(digest.digest()); }

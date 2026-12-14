@@ -115,6 +115,41 @@ class SftpOpenSshIntegrationTest {
     }
 
     @Test @EnabledIfEnvironmentVariable(named="M3_TEST_POSTGRES_URL",matches=".+")
+    void archivesOptedInRemoteSourceAfterCommit(@TempDir Path dir, DriverManagerDataSource ds) throws Exception {
+        int port=Integer.parseInt(System.getenv("M3_TEST_SFTP_PORT"));
+        String fingerprint=System.getenv("M3_TEST_SFTP_FINGERPRINT");
+        var secrets=(com.sysadminanywhere.m3.security.RuntimeSecretResolver) ref -> "testpass".getBytes(StandardCharsets.UTF_8);
+        var mapper=new ObjectMapper();
+        var jdbc=new JdbcTemplate(ds);
+        String folder="/upload/in-"+java.util.UUID.randomUUID();
+        try (var connection=SftpConnection.open("127.0.0.1",port,"m3test",fingerprint,"ref",Duration.ofSeconds(10),secrets)) {
+            var client=connection.client();
+            client.mkdir(folder);
+            String archive=folder+"/.m3-archive";
+            client.mkdir(archive);
+            try (var output=client.write(folder+"/original")) { output.write("incoming".getBytes(StandardCharsets.UTF_8)); }
+            var config=mapper.createObjectNode();
+            var settings=config.putArray("connections").addObject().put("id","c").put("type","sftp").putObject("settings");
+            settings.put("host","127.0.0.1").put("port",port).put("username","m3test").put("credentialRef","ref").put("hostKeyFingerprint",fingerprint).put("path",folder);
+            config.putArray("sources").addObject().put("id","s").put("connectionId","c").put("archiveAfterIngest",true);
+            jdbc.update("insert into community.config_bundle(version,document_json) values (1,cast(? as jsonb))",config.toString());
+            var scheduler=new DirectoryIngestScheduler(jdbc,mapper,dir.resolve("storage").toString(),0,"test",secrets);
+            scheduler.poll(); scheduler.poll(); scheduler.poll();
+            assertEquals(1,jdbc.queryForObject("select count(*) from community.message_record",Integer.class));
+            assertThrows(java.io.IOException.class, () -> client.lstat(folder+"/original"));
+            var folders=new java.util.ArrayList<String>();
+            for (var entry : client.readDir(archive)) if (!entry.getFilename().startsWith(".")) folders.add(entry.getFilename());
+            assertEquals(1,folders.size());
+            String destination=archive+"/"+folders.getFirst();
+            try (var input=client.read(destination+"/original")) { assertEquals("incoming",new String(input.readAllBytes(),StandardCharsets.UTF_8)); }
+            client.remove(destination+"/original");
+            client.rmdir(destination);
+            client.rmdir(archive);
+            client.rmdir(folder);
+        }
+    }
+
+    @Test @EnabledIfEnvironmentVariable(named="M3_TEST_POSTGRES_URL",matches=".+")
     void receivesOnceAndPreservesOriginal(@TempDir Path dir, DriverManagerDataSource ds) throws Exception {
         int port=Integer.parseInt(System.getenv("M3_TEST_SFTP_PORT")); String fingerprint=System.getenv("M3_TEST_SFTP_FINGERPRINT");
         var secrets=(com.sysadminanywhere.m3.security.RuntimeSecretResolver) ref -> "testpass".getBytes(StandardCharsets.UTF_8);

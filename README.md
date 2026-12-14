@@ -24,6 +24,26 @@ Set `M3_API_TOKEN` in non-local installations. Community then requires the same 
 
 PostgreSQL integration tests are opt-in via `M3_TEST_POSTGRES_URL`. Use an isolated test server with an `m3test`/`m3test` role granted `CREATEDB`: tests create and remove randomly named databases from `template0` without changing the database named in the URL. Abrupt termination may leave a test database behind. The full-storage test additionally requires an isolated small tmpfs through `M3_TEST_INGEST_TMPFS`; do not point it at a shared or production filesystem.
 
+## Очередь и история
+
+Планировщик использует три потока (`spring.task.scheduling.pool.size`), чтобы обход хранилища мог выполняться одновременно с приёмом и доставкой. Параллельность отправки настраивается отдельно.
+
+За цикл одна реплика начинает до 32 доставок в течение 1 секунды. Уже начатые операции завершаются. После цикла действует обычная пауза `m3.delivery.fixed-delay-ms`. Настройки Spring Boot:
+
+| Свойство | По умолчанию | Диапазон |
+| --- | ---: | ---: |
+| `m3.delivery.batch-size` | 32 | 1–1000 |
+| `m3.delivery.batch-millis` | 1000 | 1–60000 мс |
+| `m3.delivery.parallelism` | 1 | 1–32 |
+
+Для прежнего режима задайте размер пакета и параллельность 1. Параллельность ограничена на реплику. При увеличении учитывайте лимиты получателей и пула БД. Правила SEQUENTIAL сохраняют проверку очередности. Аренда выдаётся непосредственно перед доставкой.
+
+У источников directory и SFTP можно включить [архивирование после регистрации](docs/v2/rule-processing.md#архивирование-входящих-файлов). По умолчанию входные файлы остаются на месте.
+
+Для поиска используйте `GET /api/v2/messages/search` и `GET /api/v2/jobs/page`. Передавайте `nextCursor` как `cursor` без изменения фильтров до конца списка. Состав выборки может меняться при смене статусов или удалении записей. Старые методы доступны. См. [контракт](docs/v2/api-contract.yaml).
+
+Миграция V16 добавляет индексы и учёт объёма файлов без ссылок. Очистка проверяет до 64 объектов за транзакцию. В `GET /api/v2/metrics/summary` поле `orphanStorage` содержит число кандидатов `candidates`, объём `bytes` и максимальное ожидание `oldestSeconds`. Сведения о размере старых кандидатов заполняются при следующем обходе. Удаление сообщения возобновляет отсчёт для его файла и физических ссылок на него. Для старых записей без пути и при невозможности исключить общую ссылку срок начинается заново.
+
 ## Запуск в IntelliJ IDEA
 
 1. Установите JDK 21 и откройте корневой `pom.xml` как Maven-проект. Дождитесь импорта зависимостей и выберите JDK 21 в настройках проекта.

@@ -66,12 +66,87 @@ class DirectoryIngestSchedulerTest {
             assertEquals("payload-" + id, Files.readString(Path.of(key)));
         }
     }
+    @Test
+    @ExtendWith(DisposablePostgres.class)
+    @EnabledIfEnvironmentVariable(named="M3_TEST_POSTGRES_URL", matches=".+")
+    void archiveIsOptInAndRetriesAfterMissingDirectory(@TempDir Path dir, DriverManagerDataSource ds) throws Exception {
+        Path input = Files.createDirectory(dir.resolve("in"));
+        Path file = Files.writeString(input.resolve("original"),"first");
+        var jdbc = new JdbcTemplate(ds);
+        var mapper = new ObjectMapper();
+        var config = mapper.createObjectNode();
+        config.putArray("connections").addObject().put("id","c").put("type","directory").putObject("settings").put("path",input.toString());
+        var source = config.putArray("sources").addObject().put("id","s").put("connectionId","c");
+        jdbc.update("insert into community.config_bundle(version,document_json) values (1,cast(? as jsonb))",config.toString());
+        var scheduler = new DirectoryIngestScheduler(jdbc,mapper,dir.resolve("storage").toString(),0,"test");
+        scheduler.poll(); scheduler.poll();
+        var time = Files.getLastModifiedTime(file);
+        Files.writeString(file,"other");
+        Files.setLastModifiedTime(file,time);
+        scheduler.poll();
+        assertEquals(2,jdbc.queryForObject("select count(*) from community.message_record",Integer.class));
+        source.put("archiveAfterIngest",true);
+        jdbc.update("insert into community.config_bundle(version,document_json) values (2,cast(? as jsonb))",config.toString());
+        scheduler.poll(); scheduler.poll();
+        assertTrue(Files.exists(file));
+        Path archive = Files.createDirectory(input.resolve(".m3-archive"));
+        scheduler.poll();
+        assertFalse(Files.exists(file));
+        try (var files = Files.walk(archive)) {
+            assertEquals("other",Files.readString(files.filter(Files::isRegularFile).findFirst().orElseThrow()));
+        }
+        assertEquals(2,jdbc.queryForObject("select count(*) from community.message_record",Integer.class));
+    }
+
+    @Test
+    @ExtendWith(DisposablePostgres.class)
+    @EnabledIfEnvironmentVariable(named="M3_TEST_POSTGRES_URL", matches=".+")
+    void httpSourceChecksLimitsPauseDeduplicationAndDeliveryWindow(@TempDir Path dir,DriverManagerDataSource ds) throws Exception {
+        var jdbc=new JdbcTemplate(ds);
+        var mapper=new ObjectMapper();
+        var doc=mapper.readTree("""
+                {"formatVersion":"2","connections":[{"id":"c","type":"http","settings":{}}],
+                 "sources":[{"id":"in","connectionId":"c"}],
+                 "recipients":[{"id":"out","type":"directory","settings":{"path":"/tmp"}}],
+                 "rules":[{"id":"r","sourceIds":["in"],"recipientId":"out","nameTemplate":"{date}-{name}","condition":{"minBytes":3}}]}
+                """);
+        ((com.fasterxml.jackson.databind.node.ObjectNode)doc.path("recipients").get(0).path("settings")).put("path",dir.resolve("out").toString());
+        var rule=(com.fasterxml.jackson.databind.node.ObjectNode)doc.path("rules").get(0);
+        var now=java.time.LocalTime.now(java.time.ZoneOffset.UTC).withSecond(0).withNano(0);
+        rule.put("deliveryWindowUtc",now.plusHours(1)+"-"+now.plusHours(2));
+        var api=new com.sysadminanywhere.m3.api.ConfigurationController(jdbc,mapper);
+        assertTrue(api.validate(doc).errors().isEmpty());
+        jdbc.update("insert into community.config_bundle(version,document_json) values (1,cast(? as jsonb))",doc.toString());
+        var ingest=new DirectoryIngestScheduler(jdbc,mapper,dir.resolve("store").toString(),0,"test");
+        var http=new com.sysadminanywhere.m3.api.HttpIngestController(ingest,3);
+        assertEquals(400,http.receive("in","../file",java.io.InputStream.nullInputStream()).getStatusCode().value());
+        var tooBig=assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> http.receive("in","file",new java.io.ByteArrayInputStream(new byte[4])));
+        assertEquals(413,tooBig.getStatusCode().value());
+        assertEquals(0,jdbc.queryForObject("select count(*) from community.ingest_staging",Integer.class));
+        for (int i=0;i<2;i++) assertEquals(202,http.receive("in","file",new java.io.ByteArrayInputStream(new byte[3])).getStatusCode().value());
+        assertEquals(1,jdbc.queryForObject("select count(*) from community.execution_job",Integer.class));
+        jdbc.update("insert into community.flow_control(kind,target,paused) values ('source','in',true)");
+        assertEquals(503,assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> http.receive("in","file",java.io.InputStream.nullInputStream())).getStatusCode().value());
+        var delivery=new DirectoryDeliveryScheduler(jdbc,mapper,new DataSourceTransactionManager(ds),"worker","default");
+        delivery.dispatch();
+        assertEquals("READY",jdbc.queryForObject("select status from community.execution_job",String.class));
+        rule.put("deliveryWindowUtc",now.minusHours(1)+"-"+now.plusHours(1));
+        jdbc.update("update community.config_bundle set document_json=cast(? as jsonb)",doc.toString());
+        delivery.dispatch();
+        assertEquals("DELIVERED",jdbc.queryForObject("select status from community.execution_job",String.class));
+        try (var files=Files.list(dir.resolve("out"))) {
+            assertTrue(files.findFirst().orElseThrow().toString().endsWith(java.time.LocalDate.now(java.time.ZoneOffset.UTC)+"-file"));
+        }
+    }
+
     @Test void recognizesSourceReference() throws Exception {
-        Method method = DirectoryIngestScheduler.class.getDeclaredMethod("references", com.fasterxml.jackson.databind.JsonNode.class, String.class);
-        method.setAccessible(true);
-        var sources = new ObjectMapper().readTree("[\"one\",\"two\"]");
-        assertTrue((boolean) method.invoke(null, sources, "two"));
-        assertFalse((boolean) method.invoke(null, sources, "three"));
+        var doc = new ObjectMapper().readTree("""
+                {"rules":[{"id":"r","sourceIds":["one","two"]}]}
+                """);
+        assertTrue(RuleEvaluator.evaluate(doc,"two","file",0).getFirst().selected());
+        assertFalse(RuleEvaluator.evaluate(doc,"three","file",0).getFirst().selected());
     }
 
     @Test void stableObservationRequiresAnUnchangedFileWindow() throws Exception {

@@ -67,17 +67,23 @@ public class DirectoryIngestScheduler {
     @Scheduled(fixedDelayString = "${m3.ingest.fixed-delay-ms:5000}")
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public void poll() {
-        jdbc.query("select version, document_json from community.config_bundle order by version desc limit 1", rs -> {
-            try { ingestConfiguredDirectories(mapper.readTree(rs.getString(2)), rs.getInt(1)); }
-            catch (Exception error) { throw new IllegalStateException("Directory ingestion failed", error); }
-        });
+        record Configuration(int version, String document) {}
+        var configs = jdbc.query("select version, document_json from community.config_bundle order by version desc limit 1",
+                (rs,row) -> new Configuration(rs.getInt(1),rs.getString(2)));
+        if (configs.isEmpty()) return;
+        var current = configs.getFirst();
+        try { ingestConfiguredDirectories(mapper.readTree(current.document()), current.version()); }
+        catch (Exception error) { throw new IllegalStateException("Directory ingestion failed", error); }
     }
 
     private void ingestConfiguredDirectories(JsonNode document, int configVersion) throws Exception {
         var observedFiles = new java.util.HashSet<ObservationKey>();
         for (JsonNode source : document.path("sources")) {
             String sourceId = source.path("id").asText("");
-            if (sourceId.isBlank() || !acquireSourceLease(sourceId)) continue;
+            if ("http".equals(find(document.path("connections"),source.path("connectionId").asText()).path("type").asText())) continue;
+            if (sourceId.isBlank() || Boolean.TRUE.equals(jdbc.queryForObject(
+                    "select exists(select 1 from community.flow_control where kind='source' and target=? and paused)",
+                    Boolean.class,sourceId)) || !acquireSourceLease(sourceId)) continue;
             var lost = new AtomicBoolean();
             var heartbeat = Executors.newSingleThreadScheduledExecutor(task -> {
                 Thread thread = new Thread(task, "m3-ingest-lease"); thread.setDaemon(true); return thread;
@@ -146,10 +152,11 @@ public class DirectoryIngestScheduler {
                 var previous=observations.get(key);
                 if (previous==null || previous.size()!=current.size() || previous.modifiedAt()!=current.modifiedAt()) observations.put(key,current);
                 if (!isStableObservation(previous,current,now,stabilityWindowMs)) continue;
-                register(document,version,sourceId,name,lost,temporary -> {
+                String accepted = register(document,version,sourceId,name,lost,temporary -> {
                     java.io.InputStream input;
                     try { input=client.read(remote); } catch (IOException failure) { throw new RemoteSourceFailure(); }
-                    try (var output=Files.newOutputStream(temporary)) {
+                    var digest = MessageDigest.getInstance("SHA-256");
+                    try (var output=new java.security.DigestOutputStream(Files.newOutputStream(temporary),digest)) {
                         byte[] buffer=new byte[65536];
                         while (true) {
                             int read; try { read=input.read(buffer); } catch (IOException failure) { throw new RemoteSourceFailure(); }
@@ -160,7 +167,23 @@ public class DirectoryIngestScheduler {
                     try { after=client.lstat(remote); } catch (IOException failure) { throw new RemoteSourceFailure(); }
                     if (!stableAttributes(after) || after.getSize()!=current.size() || after.getModifyTime().toMillis()!=current.modifiedAt()
                             || Files.size(temporary)!=current.size()) throw new RemoteSourceFailure();
+                    return HexFormat.of().formatHex(digest.digest());
                 });
+                if (accepted != null && archiveEnabled(document,sourceId)) {
+                    try {
+                        var archive = prefix + ".m3-archive";
+                        var folder = client.lstat(archive);
+                        var latest = client.lstat(remote);
+                        if (!folder.isDirectory() || folder.isSymbolicLink() || !stableAttributes(latest)
+                                || latest.getSize()!=current.size() || latest.getModifyTime().toMillis()!=current.modifiedAt()
+                                || lost.get() || !renewSourceLease(sourceId)) continue;
+                        String destination = archive + "/" + UUID.randomUUID();
+                        client.mkdir(destination);
+                        client.rename(remote,destination + "/" + name);
+                    } catch (IOException failure) {
+                        log.warn("SFTP archive failed after registration: sourceId={}",sourceId);
+                    }
+                }
             }
         } catch (StorageFailure failure) { throw failure; }
         catch (Exception failure) { log.warn("SFTP source unavailable or changed: sourceId={}",sourceId); }
@@ -185,31 +208,92 @@ public class DirectoryIngestScheduler {
         }
     }
 
-    @FunctionalInterface private interface CopySource { void copy(Path temporary) throws Exception; }
+    @FunctionalInterface private interface CopySource { String copy(Path temporary) throws Exception; }
     private void register(JsonNode document,int version,String sourceId,Path file,AtomicBoolean lost) {
-        register(document,version,sourceId,file.getFileName().toString(),lost,temporary -> {
-            Files.copy(file,temporary); if (!sha256(temporary).equals(sha256(file))) throw new IOException("Source changed during ingestion");
+        String accepted = register(document,version,sourceId,file.getFileName().toString(),lost,temporary -> {
+            var digest = MessageDigest.getInstance("SHA-256");
+            try (var input = new java.security.DigestInputStream(Files.newInputStream(file),digest)) {
+                Files.copy(input, temporary);
+            }
+            String checksum = HexFormat.of().formatHex(digest.digest());
+            if (!checksum.equals(sha256(file))) throw new IOException("Source changed during ingestion");
+            return checksum;
         });
+        if (accepted != null && archiveEnabled(document,sourceId)) {
+            try {
+                Path archive = file.resolveSibling(".m3-archive");
+                if (!Files.isDirectory(archive,java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                        || !Files.isRegularFile(file,java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                        || !accepted.equals(sha256(file))) throw new IOException("Archive unavailable or source changed");
+                if (lost.get() || !renewSourceLease(sourceId)) return;
+                Path destination = Files.createDirectory(archive.resolve(UUID.randomUUID().toString()));
+                Files.move(file,destination.resolve(file.getFileName()),StandardCopyOption.ATOMIC_MOVE);
+            } catch (Exception failure) {
+                log.warn("Directory archive failed after registration: sourceId={}",sourceId,failure);
+            }
+        }
     }
-    private void register(JsonNode document, int configVersion, String sourceId, String originalName, AtomicBoolean lost, CopySource copy) {
+
+    private static boolean archiveEnabled(JsonNode document,String sourceId) {
+        return find(document.path("sources"),sourceId).path("archiveAfterIngest").booleanValue();
+    }
+
+    private String register(JsonNode document, int configVersion, String sourceId, String originalName, AtomicBoolean lost, CopySource copy) {
+        return register(document,configVersion,sourceId,originalName,lost,copy,false);
+    }
+
+    public String receive(String sourceId,String name,InputStream body,long maxBytes) {
+        var config=jdbc.query("select version,document_json::text from community.config_bundle order by version desc limit 1",
+                (rs,row) -> Map.entry(rs.getInt(1),rs.getString(2)));
+        if (config.isEmpty()) throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.NOT_FOUND);
+        var current=config.getFirst();
+        JsonNode document;
+        try { document=mapper.readTree(current.getValue()); }
+        catch (IOException invalid) { throw new IllegalStateException(invalid); }
+        var source=find(document.path("sources"),sourceId);
+        var connection=find(document.path("connections"),source.path("connectionId").asText());
+        if (source.isMissingNode() || !"http".equals(connection.path("type").asText()))
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.NOT_FOUND);
+        if (Boolean.TRUE.equals(jdbc.queryForObject("select exists(select 1 from community.flow_control where kind='source' and target=? and paused)",Boolean.class,sourceId)))
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE);
+        return register(document,current.getKey(),sourceId,name,new AtomicBoolean(),temporary -> {
+            var digest=MessageDigest.getInstance("SHA-256");
+            try (var output=new java.security.DigestOutputStream(Files.newOutputStream(temporary),digest)) {
+                byte[] buffer=new byte[65536];
+                long remaining=maxBytes;
+                int count;
+                while ((count=body.read(buffer))!=-1) {
+                    if (count>remaining) throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.PAYLOAD_TOO_LARGE);
+                    output.write(buffer,0,count);
+                    remaining-=count;
+                }
+            }
+            return HexFormat.of().formatHex(digest.digest());
+        },true);
+    }
+
+    private String register(JsonNode document,int configVersion,String sourceId,String originalName,AtomicBoolean lost,CopySource copy,boolean incomingRequest) {
         Path temporary = null;
         UUID stagingId = UUID.randomUUID();
         boolean stagingRegistered = false;
         var registered=new AtomicBoolean();
         try {
-            int reserved = jdbc.update("insert into community.ingest_staging(id,source_id,owner_id) select ?,source_id,owner_id from community.source_lease where source_id=? and owner_id=? and lease_until > clock_timestamp()", stagingId, sourceId, workerId);
+            int reserved = incomingRequest
+                    ? jdbc.update("insert into community.ingest_staging(id,source_id,owner_id) values (?,?,?)",stagingId,sourceId,workerId)
+                    : jdbc.update("insert into community.ingest_staging(id,source_id,owner_id) select ?,source_id,owner_id from community.source_lease where source_id=? and owner_id=? and lease_until > clock_timestamp()", stagingId, sourceId, workerId);
             stagingRegistered = reserved == 1;
-            if (!stagingRegistered || lost.get()) return;
+            if (!stagingRegistered || lost.get()) return null;
             Path temporaryRoot = storageRoot.resolve(".m3-ingest-tmp");
             Files.createDirectories(temporaryRoot);
             temporary = temporaryRoot.resolve(stagingId + ".part");
-            copy.copy(temporary);
-            String checksum = sha256(temporary);
+            String checksum = copy.copy(temporary);
+            if (!checksum.equals(sha256(temporary))) throw new IOException("Staged content checksum mismatch");
             Path target = storageRoot.resolve(checksum.substring(0, 2)).resolve(checksum);
             // Verify pre-existing content outside the global lock. The final transaction
             // rechecks its identity before accepting it.
             var existing = Files.exists(target) ? Files.readAttributes(target, java.nio.file.attribute.BasicFileAttributes.class) : null;
             if (existing != null && !checksum.equals(sha256(target))) throw new IllegalStateException("Stored content checksum mismatch");
+            var decisions=RuleEvaluator.evaluate(document,sourceId,originalName,Files.size(temporary),RuleContent.read(document,temporary));
             Path staged = temporary;
             var tx = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
             tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -219,7 +303,7 @@ public class DirectoryIngestScheduler {
                 Integer latest = jdbc.queryForObject("select coalesce(max(version),0) from community.config_bundle", Integer.class);
                 if (latest == null || latest != configVersion) return; // Reobserve using the latest source and rule definitions.
                 // This update locks the lease row until commit, fencing a successor.
-                if (lost.get() || !renewSourceLease(sourceId)) return;
+                if (!incomingRequest && (lost.get() || !renewSourceLease(sourceId))) return;
                 try {
                     Files.createDirectories(target.getParent());
                     if (Files.exists(target)) {
@@ -233,14 +317,15 @@ public class DirectoryIngestScheduler {
                 UUID messageId = UUID.randomUUID();
                 int accepted = jdbc.update("insert into community.message_record(id, source_id, checksum, original_name, storage_key, status) values (?, ?, ?, ?, ?, 'RECEIVED') on conflict (source_id, checksum) do nothing", messageId, sourceId, checksum, originalName, target.toString());
                 if (accepted == 1) {
-                    createJobs(document, configVersion, sourceId, messageId, firstMatchOnly(document, sourceId));
+                    createJobs(decisions,configVersion,messageId);
                     jdbc.update("update community.message_record set status='NO_MATCH' where id=? and not exists (select 1 from community.execution_job where message_id=?)", messageId, messageId);
                 }
-                if (lost.get() || !renewSourceLease(sourceId)) throw new IllegalStateException("Source lease expired during registration");
+                if (!incomingRequest && (lost.get() || !renewSourceLease(sourceId))) throw new IllegalStateException("Source lease expired during registration");
                 registered.set(true);
             });
             if (registered.get()) storageAlert(sourceId,false);
-        } catch (RemoteSourceFailure error) { throw error; }
+            return registered.get() ? checksum : null;
+        } catch (RemoteSourceFailure | org.springframework.web.server.ResponseStatusException error) { throw error; }
         catch (StorageFailure error) {
             if ("storage_full".equals(error.reason)) storageAlert(sourceId,true);
             log.error("Original storage failure: reason={} storageRoot={}; ingestion stopped", error.reason, storageRoot, error);
@@ -282,31 +367,15 @@ public class DirectoryIngestScheduler {
         StorageFailure(String reason, IOException cause) { super("Original storage failure: " + reason, cause); this.reason = reason; }
     }
 
-    private void createJobs(JsonNode document, int configVersion, String sourceId, UUID messageId, boolean firstMatchOnly) {
-        for (JsonNode rule : document.path("rules")) {
-            if (!rule.path("enabled").asBoolean(true) || !references(rule.path("sourceIds"), sourceId) || !matches(rule, messageId)) continue;
-            String ruleId = rule.path("id").asText("");
-            if (ruleId.isBlank()) continue;
-            String executionGroup = rule.path("executionGroup").asText("default");
-            if (executionGroup.isBlank()) executionGroup = "default";
-            jdbc.update("insert into community.execution_job(id, message_id, rule_id, rule_version, execution_group, status) values (?, ?, ?, ?, ?, 'READY')", UUID.randomUUID(), messageId, ruleId, configVersion, executionGroup);
-            if (firstMatchOnly) return;
+    private void createJobs(java.util.List<RuleEvaluator.Decision> decisions,int version,UUID messageId) {
+        for (var decision : decisions) {
+            if (!decision.selected()) continue;
+            jdbc.update("insert into community.execution_job(id,message_id,rule_id,rule_version,execution_group,status) values (?,?,?,?,?,'READY')",
+                    UUID.randomUUID(),messageId,decision.ruleId(),version,decision.group());
         }
     }
 
-    private static boolean firstMatchOnly(JsonNode document, String sourceId) {
-        for (JsonNode source : document.path("sources")) if (sourceId.equals(source.path("id").asText())) return "FIRST_MATCHING".equals(source.path("ruleSelection").asText());
-        return false;
-    }
-
     private static JsonNode find(JsonNode array, String id) { for (JsonNode n : array) if (id.equals(n.path("id").asText())) return n; return com.fasterxml.jackson.databind.node.MissingNode.getInstance(); }
-    private static boolean references(JsonNode array, String id) { for (JsonNode n : array) if (id.equals(n.asText())) return true; return false; }
-    private boolean matches(JsonNode rule, UUID messageId) {
-        String expected = rule.path("condition").path("fileNameEquals").asText();
-        if (expected.isBlank()) return true;
-        String name = jdbc.queryForObject("select original_name from community.message_record where id=?", String.class, messageId);
-        return expected.equals(name);
-    }
     private static String sha256(Path file) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         try (InputStream input = Files.newInputStream(file)) { input.transferTo(new java.security.DigestOutputStream(java.io.OutputStream.nullOutputStream(), digest)); }

@@ -51,6 +51,31 @@ public class ConfigurationController {
     }
     public record VersionInfo(int version,java.time.OffsetDateTime publishedAt) {}
 
+    public record Preview(JsonNode document,String source,String name,Long size,boolean replacement,byte[] sample) {
+        public Preview(JsonNode document,String source,String name,Long size,boolean replacement) {
+            this(document,source,name,size,replacement,null);
+        }
+    }
+
+    @PostMapping("/preview")
+    public ResponseEntity<?> preview(@RequestBody Preview request) {
+        if (request.name()==null || request.name().isBlank() || request.source()==null || request.size()==null || request.size()<0
+                || request.document()==null || !request.document().isObject() || !"2".equals(request.document().path("formatVersion").asText()))
+            return ResponseEntity.badRequest().body(Map.of("error","invalid_preview"));
+        if (request.sample()!=null && (request.sample().length>com.sysadminanywhere.m3.runtime.RuleContent.LIMIT || request.sample().length!=request.size()))
+            return ResponseEntity.badRequest().body(Map.of("error","invalid_sample_size"));
+        var published=current();
+        JsonNode config;
+        try { config=request.replacement()?request.document():merge((JsonNode)published.get("document"),request.document()); }
+        catch (IllegalArgumentException error) { return ResponseEntity.badRequest().body(Map.of("error","invalid_configuration")); }
+        var validation=validateDocument(config);
+        if (!validation.errors().isEmpty()) return ResponseEntity.badRequest().body(validation);
+        for (var source : config.path("sources")) if (request.source().equals(source.path("id").asText()))
+            return ResponseEntity.ok(Map.of("version",published.get("version"),"decisions",
+                    com.sysadminanywhere.m3.runtime.RuleEvaluator.evaluate(config,request.source(),request.name(),request.size(),request.sample())));
+        return ResponseEntity.badRequest().body(Map.of("error","unknown_source"));
+    }
+
     @PostMapping("/validate")
     public ValidationResponse validate(@RequestBody JsonNode document) {
         if (document == null || !document.isObject() || !document.has("formatVersion") || !"2".equals(document.path("formatVersion").asText())) return validateDocument(document);
@@ -158,10 +183,24 @@ public class ConfigurationController {
                 for (int i = 0; i < items.size(); i++) {
                     JsonNode item = items.get(i);
                     String type=item.path("type").asText(), base="$."+kind+"["+i+"]";
-                    if (!List.of("directory","sftp").contains(type) && !("recipients".equals(kind) && "http".equals(type))) errors.add(base+".type: unsupported type");
+                    if ("recipients".equals(kind) && List.of("s3","rabbitmq").contains(type)) {
+                        String field="s3".equals(type)?"bucket":"queue";
+                        var value=item.path("settings").path(field);
+                        String pattern="s3".equals(type)?"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]":"[A-Za-z0-9._-]{1,255}";
+                        if (!value.isTextual() || !value.asText().matches(pattern) || item.path("settings").size()!=1)
+                            errors.add(base+".settings."+field+": invalid target");
+                        continue;
+                    }
+                    if ("recipients".equals(kind) && "kafka".equals(type)) {
+                        var topic=item.path("settings").path("topic");
+                        if (item.path("settings").size()!=1 || !topic.isTextual() || !topic.asText().matches("[A-Za-z0-9._-]{1,249}") || List.of(".","..").contains(topic.asText()))
+                            errors.add(base+".settings.topic: invalid Kafka topic");
+                        continue;
+                    }
+                    if (!List.of("directory","sftp","http").contains(type)) errors.add(base+".type: unsupported type");
                     JsonNode settings=item.path("settings");
                     if (!"http".equals(type) && (!settings.path("path").isTextual() || settings.path("path").asText().isBlank())) errors.add(base+".settings.path: nonempty path required");
-                    if ("http".equals(type)) {
+                    if ("http".equals(type) && "recipients".equals(kind)) {
                         try { if (!settings.path("url").isTextual()) throw new IllegalArgumentException(); com.sysadminanywhere.m3.security.HttpDeliveryEndpoint.parse(settings.path("url").asText()); }
                         catch (IllegalArgumentException invalid) { errors.add(base+".settings.url: HTTPS endpoint or loopback HTTP without credentials, query or fragment required"); }
                         if (settings.has("tokenRef") && (!settings.path("tokenRef").isTextual() || settings.path("tokenRef").asText().isBlank())) errors.add(base+".settings.tokenRef: nonempty secret reference required");
@@ -180,6 +219,10 @@ public class ConfigurationController {
             }
             for (int i = 0; i < d.path("sources").size(); i++) {
                 String connectionId = d.path("sources").get(i).path("connectionId").asText();
+                var archive = d.path("sources").get(i).path("archiveAfterIngest");
+                if (!archive.isMissingNode() && !archive.isBoolean()) errors.add("$.sources[" + i + "].archiveAfterIngest: boolean required");
+                if (archive.booleanValue()) warnings.add("Source '" + d.path("sources").get(i).path("id").asText()
+                        + "' moves immutable inputs to .m3-archive after registration; use an exclusive directory");
                 String selection = d.path("sources").get(i).path("ruleSelection").asText("ALL_MATCHING");
                 if (!List.of("ALL_MATCHING", "FIRST_MATCHING").contains(selection)) errors.add("$.sources[" + i + "].ruleSelection: invalid selection");
                 if (connectionId.isBlank()) errors.add("$.sources[" + i + "].connectionId: required");
@@ -196,8 +239,21 @@ public class ConfigurationController {
                 if (rule.has("autoRetryUncertain") && !rule.path("autoRetryUncertain").isBoolean()) errors.add("$.rules[" + i + "].autoRetryUncertain: must be a boolean");
                 if (rule.path("autoRetryUncertain").isBoolean() && rule.path("autoRetryUncertain").asBoolean()) warnings.add("Rule '" + rule.path("id").asText() + "' allows automatic retry of uncertain deliveries when enabled on the worker; duplicate delivery is possible");
                 if (rule.has("executionGroup") && (!rule.path("executionGroup").isTextual() || rule.path("executionGroup").asText().isBlank())) errors.add("$.rules[" + i + "].executionGroup: nonempty string required");
-                if (rule.has("condition") && (!rule.path("condition").isObject() || rule.path("condition").fieldNames().hasNext() && (!rule.path("condition").has("fileNameEquals") || rule.path("condition").size() != 1 || !rule.path("condition").path("fileNameEquals").isTextual()))) errors.add("$.rules[" + i + "].condition: only fileNameEquals is supported");
-                else if (rule.path("condition").has("fileNameEquals") && rule.path("condition").path("fileNameEquals").asText().isBlank()) errors.add("$.rules[" + i + "].condition.fileNameEquals: nonempty filename required");
+                if (rule.has("deliveryWindowUtc")) {
+                    String window=rule.path("deliveryWindowUtc").asText();
+                    if (!window.matches("([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]")
+                            || window.substring(0,5).equals(window.substring(6))) errors.add("$.rules["+i+"].deliveryWindowUtc: expected HH:mm-HH:mm");
+                }
+                if (rule.has("nameTemplate")) {
+                    String template=rule.path("nameTemplate").asText();
+                    String literal=template.replace("{date}","").replace("{sha256}","").replace("{name}","");
+                    if (!rule.path("nameTemplate").isTextual() || template.isBlank() || template.length()>180
+                            || literal.chars().anyMatch(c -> Character.isISOControl(c) || "/\\:{}*?<>|\"".indexOf(c)>=0))
+                        errors.add("$.rules["+i+"].nameTemplate: invalid filename or placeholder");
+                }
+                if (rule.has("priority") && (!rule.path("priority").isIntegralNumber() || !rule.path("priority").canConvertToInt()))
+                    errors.add("$.rules["+i+"].priority: integer required");
+                if (rule.has("condition")) com.sysadminanywhere.m3.runtime.RuleEvaluator.validate(rule.path("condition"),"$.rules["+i+"].condition",errors,0);
                 for (JsonNode source : rule.path("sourceIds")) if (!sources.contains(source.asText())) errors.add("$.rules[" + i + "].sourceIds: unknown source '" + source.asText() + "'");
                 String recipient = rule.path("recipientId").asText();
                 if (recipient.isBlank()) errors.add("$.rules[" + i + "].recipientId: required");

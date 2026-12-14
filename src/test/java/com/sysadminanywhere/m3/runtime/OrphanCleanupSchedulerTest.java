@@ -23,8 +23,11 @@ class OrphanCleanupSchedulerTest {
         Files.setLastModifiedTime(folder.resolve(referenced), old);
         Files.setLastModifiedTime(folder.resolve("user-file"), old);
         var jdbc = mock(JdbcTemplate.class);
-        when(jdbc.queryForObject(anyString(), eq(Boolean.class), eq(orphan))).thenReturn(false);
-        when(jdbc.queryForObject(anyString(), eq(Boolean.class), eq(referenced))).thenReturn(true);
+        var ds = mock(javax.sql.DataSource.class);
+        when(ds.getConnection()).thenReturn(mock(java.sql.Connection.class));
+        when(jdbc.getDataSource()).thenReturn(ds);
+        when(jdbc.queryForList(contains("select distinct checksum"),eq(String.class),any(Object[].class)))
+                .thenReturn(java.util.List.of(referenced));
         when(jdbc.queryForObject(contains("first_seen"), eq(Boolean.class), eq(168L), eq(orphan))).thenReturn(true);
         new OrphanCleanupScheduler(jdbc, root.toString(), 168).cleanup();
         assertFalse(Files.exists(folder.resolve(orphan)));

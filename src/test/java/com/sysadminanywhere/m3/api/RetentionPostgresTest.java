@@ -63,6 +63,47 @@ class RetentionPostgresTest {
         assertFalse(Files.exists(file));
     }
 
+    @Test void deletingAnotherMessageDoesNotPostponeCleanup(@TempDir Path storage, DriverManagerDataSource ds) throws Exception {
+        var jdbc = new JdbcTemplate(ds);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
+        var api = new OperationsController(jdbc);
+        var cleanup = new OrphanCleanupScheduler(jdbc, storage.toString(), 168);
+        String a = "a".repeat(64), b = "b".repeat(64);
+        Path old = Files.writeString(Files.createDirectory(storage.resolve("aa")).resolve(a), "old");
+        Path recent = Files.writeString(Files.createDirectory(storage.resolve("bb")).resolve(b), "recent");
+        UUID id = UUID.randomUUID();
+        jdbc.update("insert into community.message_record(id,source_id,checksum,original_name,storage_key,status) values (?,'s',?,'recent',?,'NO_MATCH')", id,b,recent.toString());
+        cleanup.cleanup();
+        jdbc.update("update community.orphan_candidate set first_seen=now()-interval '8 days'");
+        assertEquals(202, tx.execute(s -> api.deleteMessage(id)).getStatusCode().value());
+        cleanup.cleanup();
+        assertFalse(Files.exists(old));
+        assertTrue(Files.exists(recent));
+        var stats = (java.util.Map<?,?>) api.summary().get("orphanStorage");
+        assertEquals(1L,stats.get("candidates"));
+        assertEquals(6L,((Number)stats.get("bytes")).longValue());
+        assertEquals(b, jdbc.queryForObject("select checksum from community.orphan_candidate",String.class));
+    }
+
+    @Test void physicalAliasRestartsGraceWithoutAffectingOtherCandidates(@TempDir Path storage, DriverManagerDataSource ds) throws Exception {
+        var jdbc = new JdbcTemplate(ds);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
+        var api = new OperationsController(jdbc);
+        var cleanup = new OrphanCleanupScheduler(jdbc,storage.toString(),168);
+        String a = "a".repeat(64), b = "b".repeat(64);
+        Path shared = Files.writeString(Files.createDirectory(storage.resolve("aa")).resolve(a),"shared");
+        Path other = Files.writeString(Files.createDirectory(storage.resolve("bb")).resolve(b),"old");
+        Path alias = Files.createLink(storage.resolve("alias"),shared);
+        cleanup.cleanup();
+        jdbc.update("update community.orphan_candidate set first_seen=now()-interval '8 days'");
+        UUID id = UUID.randomUUID();
+        jdbc.update("insert into community.message_record(id,source_id,checksum,original_name,storage_key,status) values (?,'s','alias','file',?,'NO_MATCH')",id,alias.toString());
+        assertEquals(202,tx.execute(s -> api.deleteMessage(id)).getStatusCode().value());
+        cleanup.cleanup();
+        assertTrue(Files.exists(shared));
+        assertFalse(Files.exists(other));
+    }
+
     @Test void protectsStorageKeyAndRestartsGraceAfterReferenceDisappears(@TempDir Path storage, DriverManagerDataSource ds) throws Exception {
         var jdbc = new JdbcTemplate(ds); var tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
         var controller = new OperationsController(jdbc);
