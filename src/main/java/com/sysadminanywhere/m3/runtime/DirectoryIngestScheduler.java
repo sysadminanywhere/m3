@@ -43,6 +43,8 @@ public class DirectoryIngestScheduler {
     private final Map<ObservationKey, FileObservation> observations = new ConcurrentHashMap<>();
     private final RuntimeSecretResolver secrets;
     private final OperationalAlerts alerts;
+    @Value("${m3.imap.properties-file:}")
+    String imapProperties="";
 
     @org.springframework.beans.factory.annotation.Autowired
     public DirectoryIngestScheduler(JdbcTemplate jdbc, ObjectMapper mapper,
@@ -94,15 +96,34 @@ public class DirectoryIngestScheduler {
             }, 10, 10, TimeUnit.SECONDS);
             try {
                 JsonNode connection = find(document.path("connections"), source.path("connectionId").asText(""));
+                if ("imap".equals(connection.path("type").asText())) {
+                    try {
+                        ImapSource.poll(jdbc,imapProperties,sourceId,connection.path("settings").path("folder").asText(),
+                            (name,message) -> !lost.get() && register(document,configVersion,sourceId,name,lost,temporary -> {
+                                var digest=MessageDigest.getInstance("SHA-256");
+                                try (var output=new java.security.DigestOutputStream(Files.newOutputStream(temporary),digest)) {
+                                    message.writeTo(output);
+                                }
+                                return HexFormat.of().formatHex(digest.digest());
+                            })!=null);
+                    } catch (StorageFailure failure) { throw failure; }
+                    catch (Exception failure) { log.warn("IMAP read failed for source {}",sourceId); }
+                    continue;
+                }
                 if ("sftp".equals(connection.path("type").asText())) {
                     ingestSftp(document,configVersion,sourceId,connection.path("settings"),lost,observedFiles);
                     continue;
                 }
-                if (!"directory".equals(connection.path("type").asText())) continue;
+                boolean smb="smb".equals(connection.path("type").asText());
+                if (!smb && !"directory".equals(connection.path("type").asText())) continue;
                 Path input = Path.of(connection.path("settings").path("path").asText());
+                if (smb && !MountedShare.available(input)) {
+                    log.warn("SMB share unavailable for source {}",sourceId);
+                    continue;
+                }
                 if (!Files.isDirectory(input)) continue;
                 try (var files = Files.list(input)) {
-                    files.filter(Files::isRegularFile).forEach(file -> {
+                    files.filter(Files::isRegularFile).filter(file -> !smb || !file.getFileName().toString().equals(MountedShare.MARKER)).forEach(file -> {
                         var key=new ObservationKey(configVersion,sourceId,file.toAbsolutePath().normalize().toString()); observedFiles.add(key);
                         if (!lost.get() && isStable(file,key)) register(document,configVersion,sourceId,file,lost);
                     });

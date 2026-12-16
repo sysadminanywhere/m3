@@ -63,6 +63,8 @@ public class DirectoryDeliveryScheduler {
     @org.springframework.beans.factory.annotation.Autowired
     private KafkaPublisher kafka;
     @org.springframework.beans.factory.annotation.Autowired
+    private MessagePipeline pipeline=new MessagePipeline("");
+    @org.springframework.beans.factory.annotation.Autowired
     private BrokerPublisher brokers;
 
     private int batchSize = 32;
@@ -164,6 +166,7 @@ public class DirectoryDeliveryScheduler {
 
     private void deliver(Job job) {
         AtomicBoolean lost = new AtomicBoolean(false);
+        Path transformed=null;
         AtomicBoolean publicationStarted = new AtomicBoolean(false);
         AtomicBoolean remoteDelivery = new AtomicBoolean(false);
         var heartbeat = Executors.newSingleThreadScheduledExecutor(task -> { Thread thread = new Thread(task, "m3-delivery-lease"); thread.setDaemon(true); return thread; });
@@ -178,6 +181,15 @@ public class DirectoryDeliveryScheduler {
                     """, (rs, row) -> new JobPayload(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),rs.getObject(5,java.time.OffsetDateTime.class)), job.id());
             JsonNode configuration = mapper.readTree(payload.configJson());
             JsonNode rule = find(configuration.path("rules"), job.ruleId());
+            if (rule.path("pipeline").isArray() && !rule.path("pipeline").isEmpty()) {
+                Path original=Path.of(payload.storageKey());
+                if (Files.size(original)>MessagePipeline.LIMIT) throw new java.io.IOException("Pipeline input exceeds 2 MiB");
+                byte[] result=pipeline.apply(BrokerPublisher.verified(original,payload.checksum()),rule.path("pipeline"));
+                transformed=Files.createTempFile("m3-transformed-",".part");
+                Files.write(transformed,result);
+                String hash=java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(result));
+                payload=new JobPayload(transformed.toString(),payload.originalName(),payload.configJson(),hash,payload.receivedAt());
+            }
             JsonNode recipient = find(configuration.path("recipients"), rule.path("recipientId").asText());
             if ("sftp".equals(recipient.path("type").asText())) {
                 remoteDelivery.set(true);
@@ -195,7 +207,7 @@ public class DirectoryDeliveryScheduler {
                 return;
             }
             String type=recipient.path("type").asText();
-            if (List.of("kafka","rabbitmq","s3").contains(type)) {
+            if (List.of("kafka","rabbitmq","s3","jdbc").contains(type)) {
                 remoteDelivery.set(true);
                 BeforePublish fence=() -> {
                     if (lost.get() || !renew(job)) throw new java.io.IOException("Delivery lease lost before publication");
@@ -218,11 +230,13 @@ public class DirectoryDeliveryScheduler {
                 jdbc.update("update community.execution_job set status='DELIVERED', completed_at=now(), lease_until=null, claimed_by=null, last_error=null where id=? and status='RUNNING' and claimed_by=? and attempts=? and lease_until > now()",job.id(),workerId,job.attempts());
                 return;
             }
-            if (!"directory".equals(recipient.path("type").asText())) throw new IllegalStateException("Unsupported recipient type");
+            if (!"directory".equals(type) && !"smb".equals(type)) throw new IllegalStateException("Unsupported recipient type");
             Path outputDirectory = Path.of(recipient.path("settings").path("path").asText());
             if (recipient.path("settings").path("path").asText().isBlank()) throw new IllegalStateException("Recipient directory is not configured");
             if (!renew(job) || lost.get()) return;
-            Files.createDirectories(outputDirectory);
+            if ("smb".equals(type)) {
+                if (!MountedShare.available(outputDirectory)) throw new java.io.IOException("SMB share unavailable");
+            } else Files.createDirectories(outputDirectory);
             Path target = outputDirectory.resolve(deliveryName(job.id(),payload,rule));
             copyAtomically(Path.of(payload.storageKey()), target, payload.checksum(), () -> {
                 if (lost.get() || !renew(job)) throw new java.io.IOException("Delivery lease lost before publication");
@@ -230,7 +244,13 @@ public class DirectoryDeliveryScheduler {
             });
             jdbc.update("update community.execution_job set status='DELIVERED', completed_at=now(), lease_until=null, claimed_by=null, last_error=null where id=? and status='RUNNING' and claimed_by=? and attempts=? and lease_until > now()", job.id(), workerId, job.attempts());
         } catch (Exception error) { recordFailure(job, remoteDelivery.get()?new java.io.IOException("Remote delivery failed"):error, publicationStarted.get()); }
-        finally { heartbeat.shutdownNow(); }
+        finally {
+            heartbeat.shutdownNow();
+            if (transformed!=null) try { Files.deleteIfExists(transformed); }
+            catch (java.io.IOException failure) {
+                org.slf4j.LoggerFactory.getLogger(DirectoryDeliveryScheduler.class).warn("Temporary pipeline output not removed for job {}",job.id());
+            }
+        }
     }
 
     private boolean renew(Job job) {

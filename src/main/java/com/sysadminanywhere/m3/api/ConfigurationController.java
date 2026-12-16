@@ -183,8 +183,8 @@ public class ConfigurationController {
                 for (int i = 0; i < items.size(); i++) {
                     JsonNode item = items.get(i);
                     String type=item.path("type").asText(), base="$."+kind+"["+i+"]";
-                    if ("recipients".equals(kind) && List.of("s3","rabbitmq").contains(type)) {
-                        String field="s3".equals(type)?"bucket":"queue";
+                    if ("recipients".equals(kind) && List.of("s3","rabbitmq","jdbc").contains(type)) {
+                        String field="jdbc".equals(type)?"destination":"s3".equals(type)?"bucket":"queue";
                         var value=item.path("settings").path(field);
                         String pattern="s3".equals(type)?"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]":"[A-Za-z0-9._-]{1,255}";
                         if (!value.isTextual() || !value.asText().matches(pattern) || item.path("settings").size()!=1)
@@ -197,7 +197,13 @@ public class ConfigurationController {
                             errors.add(base+".settings.topic: invalid Kafka topic");
                         continue;
                     }
-                    if (!List.of("directory","sftp","http").contains(type)) errors.add(base+".type: unsupported type");
+                    if ("connections".equals(kind) && "imap".equals(type)) {
+                        var settings=item.path("settings");
+                        if (!settings.path("folder").isTextual() || settings.path("folder").asText().isBlank() || settings.size()!=1)
+                            errors.add(base+".settings.folder: expected mailbox folder only");
+                        continue;
+                    }
+                    if (!List.of("directory","sftp","http","smb").contains(type)) errors.add(base+".type: unsupported type");
                     JsonNode settings=item.path("settings");
                     if (!"http".equals(type) && (!settings.path("path").isTextual() || settings.path("path").asText().isBlank())) errors.add(base+".settings.path: nonempty path required");
                     if ("http".equals(type) && "recipients".equals(kind)) {
@@ -251,6 +257,7 @@ public class ConfigurationController {
                             || literal.chars().anyMatch(c -> Character.isISOControl(c) || "/\\:{}*?<>|\"".indexOf(c)>=0))
                         errors.add("$.rules["+i+"].nameTemplate: invalid filename or placeholder");
                 }
+                if (rule.has("pipeline")) com.sysadminanywhere.m3.runtime.MessagePipeline.validate(rule.path("pipeline"),"$.rules["+i+"].pipeline",errors);
                 if (rule.has("priority") && (!rule.path("priority").isIntegralNumber() || !rule.path("priority").canConvertToInt()))
                     errors.add("$.rules["+i+"].priority: integer required");
                 if (rule.has("condition")) com.sysadminanywhere.m3.runtime.RuleEvaluator.validate(rule.path("condition"),"$.rules["+i+"].condition",errors,0);

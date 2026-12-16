@@ -1,0 +1,23 @@
+groups:
+  - name: m3
+    interval: 1m
+    rules:
+      - alert: M3QueueSlaExceeded
+        expr: m3_oldest_open_job_seconds > 900
+        for: 2m
+        labels: {severity: warning}
+      - alert: M3DeadLetters
+        expr: m3_jobs{status="DEAD_LETTER"} > 0
+        for: 1m
+        labels: {severity: warning}
+      - alert: M3StorageUnavailable
+        expr: m3_storage_available == 0
+        for: 2m
+        labels: {severity: critical}
+      - alert: M3StorageFullSoon
+        expr: |
+          predict_linear(m3_storage_usable_bytes[6h], 24 * 3600) <= 0
+          and count_over_time(m3_storage_usable_bytes[6h]) >= 60
+          and m3_storage_available == 1
+        for: 15m
+        labels: {severity: warning}

@@ -1,0 +1,30 @@
+rule_files: [m3-alerts.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: m3_oldest_open_job_seconds
+        values: "900 901+60x90"
+      - series: m3_storage_available
+        values: "1x90"
+      - series: m3_storage_usable_bytes
+        values: "1000-1x90"
+      - series: m3_storage_usable_bytes{instance="stable"}
+        values: "1000x90"
+      - series: m3_storage_available{instance="stable"}
+        values: "1x90"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: M3QueueSlaExceeded
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: M3QueueSlaExceeded
+        exp_alerts:
+          - exp_labels: {severity: warning}
+      - eval_time: 60m
+        alertname: M3StorageFullSoon
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: M3StorageFullSoon
+        exp_alerts:
+          - exp_labels: {severity: warning}

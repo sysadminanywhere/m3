@@ -61,6 +61,39 @@ paths:
         '200': {description: Saved}
         '400': {description: Invalid settings}
         '409': {description: Revision changed}
+  /api/v2/ingest:
+    post:
+      parameters:
+        - {name: source, in: query, required: true, schema: {type: string}}
+        - {name: name, in: query, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: {type: string, format: binary}
+      responses:
+        '202': {description: Accepted with source and checksum}
+        '400': {description: Invalid name}
+        '404': {description: HTTP source not found}
+        '409': {description: Configuration changed}
+        '413': {description: Input too large}
+        '503': {description: Paused}
+  /api/v2/configuration/preview-pipeline:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sample, pipeline]
+              properties:
+                sample: {type: string, format: byte}
+                pipeline: {$ref: '#/components/schemas/Pipeline'}
+      responses:
+        '200': {description: Output size in bytes and Base64 result}
+        '400': {description: Invalid request}
+        '422': {description: Stage failed}
   /api/v2/configuration/preview:
     post:
       requestBody:
@@ -75,6 +108,7 @@ paths:
                 source: {type: string}
                 name: {type: string}
                 size: {type: integer, format: int64, minimum: 0}
+                sample: {type: string, format: byte, description: Up to 2 MiB matching size}
                 replacement: {type: boolean, default: false}
       responses:
         '200': {description: Version and rule decisions without publishing or queuing jobs}
@@ -203,8 +237,8 @@ components:
       required: [id, type, settings]
       properties:
         id: {type: string, minLength: 1, pattern: '\S'}
-        type: {type: string, enum: [directory]}
-        settings: {$ref: '#/components/schemas/DirectorySettings'}
+        type: {type: string, enum: [directory, smb, sftp, http, imap]}
+        settings: {type: object, description: Transport-specific settings in rule-processing.md}
     DirectorySource:
       type: object
       required: [id, connectionId]
@@ -218,8 +252,8 @@ components:
       required: [id, type, settings]
       properties:
         id: {type: string, minLength: 1, pattern: '\S'}
-        type: {type: string, enum: [directory]}
-        settings: {$ref: '#/components/schemas/DirectorySettings'}
+        type: {type: string, enum: [directory, smb, sftp, http, kafka, rabbitmq, jdbc, s3]}
+        settings: {type: object, description: Transport-specific settings in rule-processing.md}
     Rule:
       type: object
       required: [id, sourceIds, recipientId]
@@ -234,10 +268,32 @@ components:
         autoRetryUncertain: {type: boolean, default: false, description: Requires worker opt-in and may cause duplicate delivery}
         priority: {type: integer, format: int32, default: 0}
         condition: {$ref: '#/components/schemas/Condition'}
+        deliveryWindowUtc: {type: string, example: '22:30-05:00'}
+        nameTemplate: {type: string}
+        pipeline: {$ref: '#/components/schemas/Pipeline'}
+    Pipeline:
+      type: array
+      maxItems: 12
+      items:
+        type: object
+        required: [type]
+        properties:
+          type: {type: string, enum: [csvToJson, jsonToCsv, jsonToXml, xmlToJson, xslt, xsd, jsonSchema, zip, unzip, gzip, gunzip, transcode]}
+          from: {type: string}
+          to: {type: string}
+          resource: {type: string}
+    ContentMatch:
+      type: object
+      required: [path, equals]
+      properties:
+        path: {type: string}
+        equals: {type: string}
     Condition:
       type: object
       additionalProperties: false
       properties:
+        jsonPath: {$ref: '#/components/schemas/ContentMatch'}
+        xpath: {$ref: '#/components/schemas/ContentMatch'}
         fileNameEquals: {type: string, minLength: 1}
         fileNameGlob: {type: string, minLength: 1, maxLength: 512}
         fileNameRegex: {type: string, minLength: 1, maxLength: 512}

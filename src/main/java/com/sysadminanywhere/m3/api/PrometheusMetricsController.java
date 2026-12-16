@@ -23,6 +23,7 @@ public class PrometheusMetricsController {
                    count(*) filter (where status='RETRY') as retry,
                    count(*) filter (where status='RUNNING') as running,
                    count(*) filter (where status='UNCERTAIN') as uncertain,
+                   count(*) filter (where status='DEAD_LETTER') as dead_letter,
                    count(*) filter (where status='DELIVERED') as delivered,
                    count(*) filter (where status='DELIVERED' and completed_at >= now()-interval '1 hour') as delivered_hour,
                    coalesce(greatest(0,extract(epoch from now()-min(created_at) filter (where status in ('READY','RETRY','RUNNING','UNCERTAIN')))),0) as oldest_seconds
@@ -36,7 +37,7 @@ public class PrometheusMetricsController {
             """);
         var out=new StringBuilder();
         out.append("# HELP m3_jobs Current retained jobs in the shared Community database.\n# TYPE m3_jobs gauge\n");
-        for (String state : java.util.List.of("READY","RETRY","RUNNING","UNCERTAIN","DELIVERED"))
+        for (String state : java.util.List.of("READY","RETRY","RUNNING","UNCERTAIN","DEAD_LETTER","DELIVERED"))
             out.append("m3_jobs{status=\"").append(state).append("\"} ").append(totals.get(state.toLowerCase(java.util.Locale.ROOT))).append('\n');
         out.append("# HELP m3_jobs_delivered_last_hour Retained jobs completed in the previous hour.\n# TYPE m3_jobs_delivered_last_hour gauge\n")
                 .append("m3_jobs_delivered_last_hour ").append(totals.get("delivered_hour")).append('\n')

@@ -17,6 +17,33 @@ import static org.junit.jupiter.api.Assertions.*;
 @ExtendWith(DisposablePostgres.class)
 @EnabledIfEnvironmentVariable(named="M3_TEST_POSTGRES_URL", matches=".+")
 class DeliveryRetryPostgresTest {
+    @Test void transformsHttpInputOnDeliveryOnly(@TempDir Path dir, DriverManagerDataSource ds) throws Exception {
+        var jdbc=new JdbcTemplate(ds);
+        var mapper=new ObjectMapper();
+        var output=Files.createDirectory(dir.resolve("share"));
+        assertFalse(MountedShare.available(output));
+        Files.createFile(output.resolve(MountedShare.MARKER));
+        var config=mapper.readTree("""
+                {"formatVersion":"2","connections":[{"id":"in","type":"http","settings":{}}],
+                 "sources":[{"id":"s","connectionId":"in"}],
+                 "recipients":[{"id":"out","type":"smb","settings":{}}],
+                 "rules":[{"id":"convert","sourceIds":["s"],"recipientId":"out","pipeline":[{"type":"csvToJson"}]}]}
+                """);
+        ((com.fasterxml.jackson.databind.node.ObjectNode)config.at("/recipients/0/settings")).put("path",output.toString());
+        jdbc.update("insert into community.config_bundle(version,document_json) values (1,cast(? as jsonb))",config.toString());
+        var ingest=new DirectoryIngestScheduler(jdbc,mapper,dir.resolve("storage").toString(),0,"test");
+        var api=new com.sysadminanywhere.m3.api.HttpIngestController(ingest,1024);
+        byte[] csv="sku,qty\nA,2\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        for (int attempt=0;attempt<2;attempt++)
+            assertEquals(202,api.receive("s","example.csv",new java.io.ByteArrayInputStream(csv)).getStatusCode().value());
+        var id=jdbc.queryForObject("select id from community.execution_job",UUID.class);
+        new DirectoryDeliveryScheduler(jdbc,mapper,new DataSourceTransactionManager(ds),"worker","default",1,300,false).dispatch();
+        assertEquals("DELIVERED",jdbc.queryForObject("select status from community.execution_job",String.class));
+        assertEquals("2",mapper.readTree(output.resolve(id+"-example.csv").toFile()).at("/0/qty").asText());
+        var path=jdbc.queryForObject("select storage_key from community.message_record",String.class);
+        assertArrayEquals(csv,Files.readAllBytes(Path.of(path)));
+    }
+
     @Test void uncertainAutoRetryRequiresBothOptInsAndKeepsHistory(@TempDir Path dir, DriverManagerDataSource ds) throws Exception {
         var jdbc = new JdbcTemplate(ds); var mapper = new ObjectMapper();
         Path original = Files.writeString(dir.resolve("original"), "payload"); Path output = dir.resolve("out");

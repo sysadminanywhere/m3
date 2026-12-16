@@ -1,5 +1,7 @@
 # M3 Community v2
 
+[Development roadmap](docs/v2/roadmap.md) · [Routing, transports and pipeline examples](docs/v2/rule-processing.md) · [API](docs/v2/api-contract.yaml) · [SLA and capacity alerts](docs/PROMETHEUS.md)
+
 Stateless Java 21 service for accepting and executing published rule configurations. The service stores durable state in PostgreSQL and is independent of Enterprise.
 
 ```powershell
